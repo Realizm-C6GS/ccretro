@@ -1,5 +1,10 @@
 # CCRetro — Collatz Conjecture benchmark (GMP/OpenMP + DJGPP)
 
+> **Current checkout** — See the [K7 and Pentium 4 benchmark guide](bench/README.md)
+> for 32-bit RETRO builds, timing, tests and results templates. This revision uses
+> `cc.c` and the Windows batch files. The Makefile and split sources described below
+> are absent from this revision.
+
 CCRetro is a Collatz Conjecture benchmark that uses GMP for big integers and supports:
 - Modern native builds (multi-threaded via OpenMP, plus a single-thread build)
 - Retro DOS builds via DJGPP (single-thread)

@@ -1,0 +1,1 @@
+machine,date,cpu_model,core_stepping,actual_MHz,multiplier,FSB_base_MHz,L1D_KiB,L2_KiB,L3_KiB,motherboard,chipset,BIOS,RAM_type,RAM_MiB,RAM_channels,RAM_clock_MHz,RAM_timings,OS_service_pack,HT_enabled,affinity,power_mode,thermal_notes,background_load,source_revision,patch_sha256,compiler_version,build_flags,kit_manifest,raw_log,report_csv,notes

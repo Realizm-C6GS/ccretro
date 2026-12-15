@@ -8,14 +8,17 @@ set "SRC=cc.c"
 set "OUTDIR=build-32"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
-set "CC=gcc"
+if not defined CC set "CC=gcc"
+
+REM Strict benchmark subset. Dedicated output, no silent tuning fallback.
+if /I "%~1"=="bench" goto :bench
 
 REM Your retro flags per target:
 REM gcc -Ofast -march=native -mtune=native -ffast-math -fomit-frame-pointer -funroll-loops -ftree-vectorize -flto cc.c -o cc-retro.exe -DRETRO
 set "COMMON=-Ofast -ffast-math -fomit-frame-pointer -funroll-loops -ftree-vectorize -flto -DRETRO"
 
 REM Valid 32-bit arches for old PCs
-set MARCH_LIST=i386 i486 i586 pentium i686 pentiumpro pentium2 pentium3 pentium3m pentium-m pentium4 prescott
+set MARCH_LIST=i386 i486 i586 pentium i686 pentiumpro pentium2 pentium3 pentium3m pentium-m pentium4 prescott athlon-tbird athlon-xp
 
 echo [retro-32] Building with %CC% %SRC%
 for %%A in (%MARCH_LIST%) do call :build32 %%A
@@ -41,3 +44,18 @@ if errorlevel 1 (
   echo [retro-32] OK
 )
 goto :eof
+
+:bench
+set "OUTDIR=build-32\bench"
+if not exist "%OUTDIR%" mkdir "%OUTDIR%"
+set "COMMON=-m32 -DRETRO -O3 -fomit-frame-pointer -funroll-loops -ftree-vectorize -flto -Wl,--no-insert-timestamp"
+call :target i686 generic || exit /b 1
+for %%A in (athlon-tbird athlon-xp pentium2 pentium3 pentium4 prescott) do (
+  call :target %%A %%A || exit /b 1
+)
+exit /b 0
+
+:target
+echo %CC% %COMMON% -march=%1 -mtune=%2
+"%CC%" %COMMON% -march=%1 -mtune=%2 "%SRC%" -o "%OUTDIR%\%1.exe"
+exit /b %errorlevel%

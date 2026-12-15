@@ -9,6 +9,10 @@
 // - Keeps hybrid Collatz (GMP + batched shifts + 64-bit fast path) — exact & faster.
 // - Output remains compact; logging guarded with critical sections.
 
+#if defined(RETRO) && defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -20,6 +24,42 @@
 // RETRO MODE (single-thread by design)
 // ====================================================
 
+#include <errno.h>
+#include "retro_cpu.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+/* Subtract integer ticks before converting to seconds, even on 32-bit hosts. */
+#if defined(_WIN32)
+#define RETRO_TIMER "QPC"
+static int64_t timer_hz(void){
+    LARGE_INTEGER f;
+    return QueryPerformanceFrequency(&f) ? f.QuadPart : 0;
+}
+static int64_t timer_now(void){
+    LARGE_INTEGER t;
+    return QueryPerformanceCounter(&t) ? t.QuadPart : -1;
+}
+#elif defined(CLOCK_MONOTONIC) && !defined(__DJGPP__)
+#define RETRO_TIMER "monotonic"
+static int64_t timer_hz(void){ return 1000000000; }
+static int64_t timer_now(void){
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t)) return -1;
+    return (int64_t)t.tv_sec*1000000000 + t.tv_nsec;
+}
+#else
+/* Portable CPU-time fallback, including DOS. Never label this wall time. */
+#define RETRO_TIMER "clock-cpu"
+static int64_t timer_hz(void){ return CLOCKS_PER_SEC; }
+static int64_t timer_now(void){
+    clock_t t=clock();
+    return t==(clock_t)-1 ? -1 : (int64_t)t;
+}
+#endif
+
 static uint32_t *collatz_cache = NULL;
 static unsigned  LIMIT         = 0;
 static int       log_enable    = 0;
@@ -27,16 +67,32 @@ static int       nostep_enable = 0; // -nostep or -ustep
 
 static void usage_retro(void){
     printf("Usage: ccretro.exe -start EXP -end EXP [-stepsize N|-nostep|-ustep] [-log]\n");
+    printf("       ccretro.exe -cpu             CPU and cache inventory (-1 unknown)\n");
+    printf("       ccretro.exe -bench PASSES    full sweeps, requires fixed train.cfg\n");
     printf("  EXP must be <= 20. Example: ccretro.exe -start 1 -end 20 -nostep -log\n");
 }
 
-static int is_p2(unsigned x){ return x && !(x&(x-1)); }
+static const unsigned cache_kib[]={
+    4,8,16,32,48,64,96,128,192,256,384,512,768,1024,1536,2048,4096
+};
 
-static int load_limit_from_cfg(void){
+static int load_limit_from_cfg(int strict){
     FILE *f=fopen("train.cfg","r");
     if(!f) return 0;
-    unsigned v=0; int ok=(fscanf(f,"%u",&v)==1); fclose(f);
-    if(!ok || !is_p2(v) || v<(1u<<12) || v>(1u<<20)) return 0;
+    unsigned v=0;
+    int ok;
+    if(strict){
+        /* Reject malformed or overflowing input instead of silently training. */
+        int c;
+        while((c=fgetc(f))>='0' && c<='9'){
+            v=v*10u+(unsigned)(c-'0');
+            if(v>(1u<<20)) break;
+        }
+        while(c==' ' || c=='\t' || c=='\r' || c=='\n') c=fgetc(f);
+        ok=(c==EOF && !ferror(f));
+    } else ok=fscanf(f,"%u",&v)==1;
+    fclose(f);
+    if(!ok || v%256 || v<1024 || v>(1u<<20)) return 0;
     LIMIT=v; printf("[retro] Loaded LIMIT=%u from train.cfg\n",LIMIT);
     return 1;
 }
@@ -48,28 +104,28 @@ static void save_limit_to_cfg(void){
 static void train_cache(void){
     printf("[retro] Training cache size...\n");
     double best=1e300; unsigned bestL=(1u<<12);
-    for(unsigned e=12;e<=20;e++){
-        unsigned L=(1u<<e);
+    for(size_t i=0;i<sizeof(cache_kib)/sizeof(cache_kib[0]);i++){
+        unsigned L=cache_kib[i]*256u;
         size_t bytes=(size_t)L*sizeof(uint32_t);
         uint32_t*buf=(uint32_t*)malloc(bytes);
         if(!buf) break;
         for(unsigned i=0;i<L;i++) buf[i]=0;
-        const int passes=3;
+        const unsigned passes=3+1048576u/L;
         volatile uint32_t sink=0;
-        clock_t t0=clock();
-        for(int p=0;p<passes;p++){
+        int64_t t0=timer_now();
+        for(unsigned p=0;p<passes;p++){
             for(unsigned i=0;i<L;i++) buf[i]=(uint32_t)i;
             for(unsigned i=0;i<L;i++) sink+=buf[i];
         }
-        clock_t t1=clock();
-        double secs=(double)(t1-t0)/CLOCKS_PER_SEC;
-        double score=secs/(passes*2.0*L);
+        int64_t t1=timer_now();
         free(buf);
+        if(t0<0 || t1<=t0) continue;
+        double score=(double)(t1-t0)/(passes*2.0*L);
         if(score+score*0.01<best){ best=score; bestL=L; }
     }
     LIMIT=bestL;
-    printf("[retro-train] Selected LIMIT=%u (%u MB)\n",
-           LIMIT,(unsigned)((LIMIT*sizeof(uint32_t))/(1024u*1024u)));
+    printf("[retro-train] Selected LIMIT=%u (%u KiB)\n",
+           LIMIT,(unsigned)((LIMIT*sizeof(uint32_t))/1024u));
     save_limit_to_cfg();
 }
 
@@ -136,9 +192,71 @@ static uint64_t collatz64(uint64_t n){
     return it;
 }
 
+/* Fixed workload, one lookup/trajectory per seed. Keep the hot loop visible
+   in linked disassembly. The volatile start forces a new sweep on each call. */
+static volatile uint32_t first_seed=2;
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int benchmark_sweep(uint64_t *length_out, uint32_t *seed_out){
+    uint64_t longest=0;
+    uint32_t winner=0;
+    for(uint32_t n=first_seed;n<(1u<<21);++n){
+        uint64_t length=collatz64(n);
+        if(length>longest){ longest=length; winner=n; }
+    }
+    *length_out=longest;
+    *seed_out=winner;
+    return longest==556 && winner==1723519;
+}
+
+static int benchmark(const char *arg){
+    char *end;
+    errno=0;
+    unsigned long passes=strtoul(arg,&end,10);
+    if(errno || *arg<'0' || *arg>'9' || *end || !passes || passes>10000){
+        fprintf(stderr,"[retro] -bench needs 1..10000 passes\n");
+        return 1;
+    }
+    if(!load_limit_from_cfg(1)){
+        fprintf(stderr,"[retro] -bench requires a valid fixed train.cfg\n");
+        return 1;
+    }
+    build_cache();
+    int64_t hz=timer_hz();
+    uint64_t length;
+    uint32_t seed;
+    int ok=benchmark_sweep(&length,&seed); /* warm the code and data before starting */
+    int64_t start=timer_now();
+    for(unsigned long i=0;i<passes;++i) ok &= benchmark_sweep(&length,&seed);
+    int64_t stop=timer_now();
+    free(collatz_cache);
+    if(!ok){
+        fprintf(stderr,"[retro] benchmark maximum mismatch\n");
+        return 1;
+    }
+    if(hz<=0 || start<0 || stop<=start){
+        fprintf(stderr,"[retro] timer failed or interval too short\n");
+        return 1;
+    }
+    printf("BENCH v=1 timer=%s hz=%lld ticks=%lld seconds=%.9f limit=%u "
+           "passes=%lu seeds=2097150 length=%llu n=%u\n",
+           RETRO_TIMER,(long long)hz,(long long)(stop-start),
+           (double)(stop-start)/hz,LIMIT,passes,(unsigned long long)length,(unsigned)seed);
+    return 0;
+}
+
 int main(int argc,char**argv){
     unsigned startP=1,endP=20; unsigned long long stepCount=1000ULL;
     if(argc==1){ usage_retro(); return 0; }
+    if(argc==2 && !strcmp(argv[1],"-cpu")){ print_cpu(); return 0; }
+    for(int i=1;i<argc;++i){
+        if(!strcmp(argv[i],"-bench")){
+            if(argc==3 && i==1) return benchmark(argv[2]);
+            usage_retro();
+            return 1;
+        }
+    }
     for(int i=1;i<argc;i++){
         if(strcmp(argv[i],"-start")==0&&i+1<argc) startP=(unsigned)atoi(argv[++i]);
         else if(strcmp(argv[i],"-end")==0&&i+1<argc) endP=(unsigned)atoi(argv[++i]);
@@ -149,7 +267,7 @@ int main(int argc,char**argv){
     if(endP<startP){ unsigned t=startP; startP=endP; endP=t; }
     if(startP>20||endP>20){ fprintf(stderr,"[retro] ERROR: exponent too large. Max=20\n"); return 1; }
 
-    if(!load_limit_from_cfg()){ printf("[retro] train.cfg missing or invalid -> retraining\n"); train_cache(); }
+    if(!load_limit_from_cfg(0)){ printf("[retro] train.cfg missing or invalid -> retraining\n"); train_cache(); }
     build_cache();
 
     if(nostep_enable) printf("[retro] step=none (full sweep)\n");
@@ -157,6 +275,7 @@ int main(int argc,char**argv){
 
     FILE*lf=NULL; if(log_enable) lf=fopen("cc.log","a");
 
+    int64_t hz=timer_hz(), t0=timer_now();
     uint64_t maxIter=0,maxN=0;
     for(unsigned p=startP;p<=endP;p++){
         uint64_t base=1ULL<<p, end=(1ULL<<(p+1)), range=end-base;
@@ -183,9 +302,15 @@ int main(int argc,char**argv){
             }
         }
     }
+    int64_t t1=timer_now();
     if(lf) fclose(lf);
     printf("[retro] Longest length=%llu at n=%llu\n",(unsigned long long)maxIter,(unsigned long long)maxN);
     free(collatz_cache);
+    if(hz<=0 || t0<0 || t1<t0){
+        fprintf(stderr,"[retro] Timer unavailable\n");
+        return 0; /* Preserve ordinary runs on systems without a usable timer. */
+    }
+    printf("[retro] Runtime %.9f seconds (scan, %s)\n",(double)(t1-t0)/hz,RETRO_TIMER);
     return 0;
 }
 

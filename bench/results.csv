@@ -1,0 +1,1 @@
+machine,profile,vendor,family,model,stepping,L1D_KiB,L2_KiB,MMX,3DNow,SSE,SSE2,SSE3,target,binary,sha256,pilot_choice_KiB,passes,entries,KiB,fixed,selected,pilot_median_s,test_1_s,test_2_s,test_3_s,test_4_s,test_5_s,test_6_s,test_7_s,median_s,MAD_s,seeds_per_s,paired_speedup_vs_common
